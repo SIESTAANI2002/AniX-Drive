@@ -1,0 +1,6 @@
+{
+  "name": "AT Cloud",
+  "description": "Multi-Google Drive File Manager and Server-Side Cloner for seamless cross-account file transfers without local bandwidth usage.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <cache-path name="viewer_cache" path="viewer_cache/" />
+    <cache-path name="shared_cache" path="." />
+    <files-path name="app_files" path="." />
+    <files-path name="downloaded_files" path="downloads/AniXDrive/" />
+    <external-files-path name="downloaded_external_files" path="Download/AniXDrive/" />
+    <external-path name="external_files" path="." />
+</paths>

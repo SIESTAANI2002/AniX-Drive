@@ -1,0 +1,537 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>AniX CAD DWG Bridge</title>
+</head>
+<body>
+<script type="module">
+  import createModule from 'https://appassets.androidplatform.net/assets/cad/libredwg-wasm.js';
+  window.createModule = createModule;
+
+  window.__libreDwgInstance = null;
+  window.__chunkBuffer = [];
+
+  function reportProgress(msg) {
+    try {
+      if (window.AndroidDwgBridge && window.AndroidDwgBridge.onProgress) {
+        window.AndroidDwgBridge.onProgress(String(msg || ''));
+      }
+    } catch (_) {}
+  }
+
+  function reportError(err) {
+    const msg = (err && err.message) ? err.message : String(err || 'Unknown DWG decode error');
+    try {
+      if (window.AndroidDwgBridge && window.AndroidDwgBridge.onDwgError) {
+        window.AndroidDwgBridge.onDwgError(msg);
+      }
+    } catch (_) {}
+  }
+
+  window.addEventListener('error', (ev) => {
+    reportError(ev && (ev.error || ev.message || 'Unhandled DWG script error'));
+  });
+  window.addEventListener('unhandledrejection', (ev) => {
+    reportError(ev && (ev.reason || 'Unhandled DWG promise rejection'));
+  });
+
+  window.resetDwgChunks = function () {
+    window.__chunkBuffer = [];
+  };
+
+  window.appendDwgChunk = function (chunk) {
+    window.__chunkBuffer.push(chunk);
+  };
+
+  function base64ToUint8Array(b64) {
+    const binary = atob(b64);
+    const len = binary.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  }
+
+  function resolveColorIndex(entity, layerColorMap) {
+    if (entity && typeof entity.colorIndex === 'number' && entity.colorIndex > 0 && entity.colorIndex !== 256) {
+      return entity.colorIndex;
+    }
+    const layerName = (entity && entity.layer) ? String(entity.layer) : '0';
+    const layerCol = layerColorMap.get(layerName);
+    return (typeof layerCol === 'number' && layerCol > 0) ? layerCol : 7;
+  }
+
+  function transformPoint(pt, origin, sx, sy, rotRad) {
+    const lx = (pt.x || 0) * sx;
+    const ly = (pt.y || 0) * sy;
+    const cosR = Math.cos(rotRad);
+    const sinR = Math.sin(rotRad);
+    return {
+      x: (origin.x || 0) + lx * cosR - ly * sinR,
+      y: (origin.y || 0) + lx * sinR + ly * cosR
+    };
+  }
+
+  function sampleBulgeSegment(p1, p2, bulge) {
+    if (!bulge || Math.abs(bulge) < 1e-6) return [p2];
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const chord = Math.hypot(dx, dy);
+    if (chord < 1e-9) return [p2];
+    const theta = 4 * Math.atan(bulge);
+    const sinHalf = Math.sin(theta / 2);
+    if (Math.abs(sinHalf) < 1e-9) return [p2];
+    const r = Math.abs(chord / (2 * sinHalf));
+    const s = (chord / 2) / Math.tan(theta / 2);
+    const mx = (p1.x + p2.x) / 2;
+    const my = (p1.y + p2.y) / 2;
+    const nx = -dy / chord;
+    const ny = dx / chord;
+    const cx = mx + nx * s;
+    const cy = my + ny * s;
+    const a1 = Math.atan2(p1.y - cy, p1.x - cx);
+    const steps = Math.max(4, Math.min(20, Math.ceil(Math.abs(theta) / (Math.PI / 10))));
+    const out = [];
+    for (let i = 1; i <= steps; i++) {
+      const a = a1 + (theta * i) / steps;
+      out.push({ x: cx + r * Math.cos(a), y: cy + r * Math.sin(a) });
+    }
+    return out;
+  }
+
+  function collectPolylinePoints(entity) {
+    const rawVerts = entity.vertices || entity.points || [];
+    if (!Array.isArray(rawVerts) || rawVerts.length === 0) return [];
+    const pts = [];
+    for (let i = 0; i < rawVerts.length; i++) {
+      const v = rawVerts[i];
+      if (!v || !isFinite(v.x) || !isFinite(v.y)) continue;
+      const p1 = { x: Number(v.x), y: Number(v.y) };
+      if (i === 0) pts.push(p1);
+      const next = rawVerts[i + 1];
+      if (next && isFinite(next.x) && isFinite(next.y)) {
+        const p2 = { x: Number(next.x), y: Number(next.y) };
+        const seg = sampleBulgeSegment(p1, p2, Number(v.bulge || 0));
+        for (const sp of seg) pts.push(sp);
+      }
+    }
+    return pts;
+  }
+
+  const MAX_ENTITIES = 35000;
+
+  function emitEntity(entity, out, layerColorMap, blockMap, xform, depth) {
+    if (!entity || !entity.type || out.length >= MAX_ENTITIES) return;
+    const layer = (entity.layer ? String(entity.layer) : '0') || '0';
+    const colorIndex = resolveColorIndex(entity, layerColorMap);
+    const apply = (pt) => xform ? transformPoint(pt, xform.origin, xform.sx, xform.sy, xform.rot) : { x: Number(pt.x || 0), y: Number(pt.y || 0) };
+    const radToDeg = 180 / Math.PI;
+    const rotDeg = xform ? xform.rot * radToDeg : 0;
+    const uniformScale = xform ? (Math.abs(xform.sx) + Math.abs(xform.sy)) / 2 : 1;
+
+    switch (entity.type) {
+      case 'LINE': {
+        if (entity.startPoint && entity.endPoint) {
+          out.push({ t: 'LINE', l: layer, c: colorIndex, s: apply(entity.startPoint), e: apply(entity.endPoint) });
+        }
+        break;
+      }
+      case 'LWPOLYLINE':
+      case 'POLYLINE': {
+        const pts = collectPolylinePoints(entity).map(apply);
+        if (pts.length >= 2) {
+          const closed = Boolean((entity.flag || 0) & 512) || Boolean((entity.flag || 0) & 1);
+          out.push({ t: 'POLYLINE', l: layer, c: colorIndex, p: pts, cl: closed });
+        }
+        break;
+      }
+      case 'SPLINE': {
+        const raw = entity.fitPoints && entity.fitPoints.length >= 2 ? entity.fitPoints : entity.controlPoints;
+        if (Array.isArray(raw) && raw.length >= 2) {
+          out.push({ t: 'POLYLINE', l: layer, c: colorIndex, p: raw.map(apply), cl: Boolean((entity.flag || 0) & 1) });
+        }
+        break;
+      }
+      case 'CIRCLE': {
+        if (entity.center && entity.radius > 0) {
+          out.push({ t: 'CIRCLE', l: layer, c: colorIndex, pt: apply(entity.center), r: Number(entity.radius) * uniformScale });
+        }
+        break;
+      }
+      case 'ARC': {
+        if (entity.center && entity.radius > 0) {
+          const sDeg = Number(entity.startAngle || 0) * radToDeg + rotDeg;
+          const eDeg = Number(entity.endAngle || Math.PI * 2) * radToDeg + rotDeg;
+          out.push({ t: 'ARC', l: layer, c: colorIndex, pt: apply(entity.center), r: Number(entity.radius) * uniformScale, sa: sDeg, ea: eDeg });
+        }
+        break;
+      }
+      case 'ELLIPSE': {
+        if (entity.center && entity.majorAxisEndPoint) {
+          const maj = xform
+            ? transformPoint(entity.majorAxisEndPoint, { x: 0, y: 0 }, xform.sx, xform.sy, xform.rot)
+            : { x: Number(entity.majorAxisEndPoint.x || 1), y: Number(entity.majorAxisEndPoint.y || 0) };
+          out.push({ t: 'ELLIPSE', l: layer, c: colorIndex, pt: apply(entity.center), maj: maj, rat: Number(entity.axisRatio || 0.5) });
+        }
+        break;
+      }
+      case 'POINT': {
+        if (entity.position) {
+          out.push({ t: 'POINT', l: layer, c: colorIndex, pt: apply(entity.position) });
+        }
+        break;
+      }
+      case 'SOLID':
+      case '3DFACE': {
+        const corners = [entity.corner1, entity.corner2, entity.corner3, entity.corner4].filter(Boolean);
+        if (corners.length >= 2) {
+          out.push({ t: 'POLYLINE', l: layer, c: colorIndex, p: corners.map(apply), cl: true });
+        }
+        break;
+      }
+      case 'TEXT':
+      case 'MTEXT': {
+        const pos = entity.insertionPoint || entity.startPoint || entity.position;
+        const txt = String(entity.text || '').trim();
+        if (pos && txt) {
+          out.push({ t: 'TEXT', l: layer, c: colorIndex, pt: apply(pos), txt: txt, h: Math.max(0.5, Number(entity.textHeight || entity.height || 2.5) * uniformScale) });
+        }
+        break;
+      }
+      case 'INSERT':
+      case 'DIMENSION': {
+        if (depth >= 4) break;
+        const blockName = entity.name;
+        const blockEnts = blockName ? blockMap.get(blockName) : null;
+        if (Array.isArray(blockEnts) && blockEnts.length > 0) {
+          const insPt = entity.insertionPoint || { x: 0, y: 0 };
+          const sx = Number(entity.xScale != null ? entity.xScale : 1) || 1;
+          const sy = Number(entity.yScale != null ? entity.yScale : 1) || 1;
+          const rot = Number(entity.rotation || 0);
+          const origin = apply(insPt);
+          const childXform = {
+            origin: origin,
+            sx: (xform ? xform.sx : 1) * sx,
+            sy: (xform ? xform.sy : 1) * sy,
+            rot: (xform ? xform.rot : 0) + rot
+          };
+          for (const child of blockEnts) {
+            emitEntity(child, out, layerColorMap, blockMap, childXform, depth + 1);
+            if (out.length >= MAX_ENTITIES) break;
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  function extractFastModelSpace(lib, dwgPtr, DwgObjectType, fallbackAcadVer) {
+    lib.prepareStringDecoder(dwgPtr);
+    const layerColorMap = new Map();
+    layerColorMap.set('0', 7);
+    const layerHandleToName = new Map();
+
+    const layerTios = lib.dwg_getall_LAYER(dwgPtr) || [];
+    for (const tio of layerTios) {
+      try {
+        const name = lib.dwg_dynapi_entity_data(tio, 'name');
+        if (name) {
+          const colObj = lib.dwg_dynapi_entity_data(tio, 'color');
+          const ci = colObj && typeof colObj.index === 'number' ? colObj.index : 7;
+          layerColorMap.set(String(name), ci);
+          const obj = lib.dwg_obj_generic_to_object ? lib.dwg_obj_generic_to_object(tio) : 0;
+          if (obj) {
+            const h = lib.dwg_obj_get_handle_value(obj);
+            if (h != null) layerHandleToName.set(String(h), String(name));
+          }
+        }
+      } catch (_) {}
+    }
+
+    function getEntityLayerAndColor(entPtr) {
+      let layerName = '0';
+      let colorIndex = 7;
+      try {
+        const lref = lib.dwg_object_entity_get_layer_object_ref(entPtr);
+        if (lref && lref.handleref && lref.handleref.value != null) {
+          layerName = layerHandleToName.get(String(lref.handleref.value)) || '0';
+        }
+      } catch (_) {}
+      try {
+        const col = lib.dwg_object_entity_get_color_object(entPtr);
+        if (col && typeof col.index === 'number' && col.index > 0 && col.index !== 256) {
+          colorIndex = col.index;
+        } else {
+          colorIndex = layerColorMap.get(layerName) || 7;
+        }
+      } catch (_) {}
+      return { layerName, colorIndex };
+    }
+
+    let objPtrs = [];
+    try {
+      objPtrs = lib.dwg_getall_entities_in_model_space(dwgPtr) || [];
+    } catch (_) {}
+    if (!objPtrs.length) {
+      const total = lib.dwg_get_num_objects(dwgPtr) || 0;
+      const cap = Math.min(total, 120000);
+      for (let i = 0; i < cap; i++) {
+        objPtrs.push(lib.dwg_get_object(dwgPtr, i));
+      }
+    }
+
+    const out = [];
+    const radToDeg = 180 / Math.PI;
+    for (let i = 0; i < objPtrs.length && out.length < MAX_ENTITIES; i++) {
+      const objPtr = objPtrs[i];
+      if (!objPtr) continue;
+      let entPtr, tio, ft;
+      try {
+        entPtr = lib.dwg_object_to_entity(objPtr);
+        tio = lib.dwg_object_to_entity_tio(objPtr);
+        if (!entPtr || !tio) continue;
+        ft = lib.dwg_object_get_fixedtype(objPtr);
+      } catch (_) {
+        continue;
+      }
+
+      const { layerName, colorIndex } = getEntityLayerAndColor(entPtr);
+
+      try {
+        if (ft === DwgObjectType.DWG_TYPE_LINE) {
+          const s = lib.dwg_dynapi_entity_data(tio, 'start');
+          const e = lib.dwg_dynapi_entity_data(tio, 'end');
+          if (s && e && isFinite(s.x) && isFinite(s.y) && isFinite(e.x) && isFinite(e.y)) {
+            out.push({ t: 'LINE', l: layerName, c: colorIndex, s: { x: s.x, y: s.y }, e: { x: e.x, y: e.y } });
+          }
+        } else if (ft === DwgObjectType.DWG_TYPE_LWPOLYLINE) {
+          const numPts = lib.dwg_dynapi_entity_data(tio, 'num_points') || 0;
+          const ptsPtr = lib.dwg_dynapi_entity_data(tio, 'points');
+          const flag = lib.dwg_dynapi_entity_data(tio, 'flag') || 0;
+          if (numPts >= 2 && ptsPtr) {
+            const rawPts = lib.dwg_ptr_to_point2d_array(ptsPtr, Math.min(numPts, 4096));
+            const numBulges = lib.dwg_dynapi_entity_data(tio, 'num_bulges') || 0;
+            const bulgesPtr = lib.dwg_dynapi_entity_data(tio, 'bulges');
+            const bulges = (numBulges > 0 && bulgesPtr) ? lib.dwg_ptr_to_double_array(bulgesPtr, Math.min(numBulges, 4096)) : [];
+            const verts = rawPts.map((pt, idx) => ({ x: pt.x, y: pt.y, bulge: bulges[idx] || 0 }));
+            const sampled = collectPolylinePoints({ vertices: verts });
+            if (sampled.length >= 2) {
+              out.push({ t: 'POLYLINE', l: layerName, c: colorIndex, p: sampled, cl: Boolean((flag & 512) || (flag & 1)) });
+            }
+          }
+        } else if (ft === DwgObjectType.DWG_TYPE_POLYLINE_2D) {
+          const pts = lib.dwg_entity_polyline_2d_get_points ? lib.dwg_entity_polyline_2d_get_points(objPtr) : [];
+          if (Array.isArray(pts) && pts.length >= 2) {
+            const flag = lib.dwg_dynapi_entity_data(tio, 'flag') || 0;
+            out.push({
+              t: 'POLYLINE',
+              l: layerName,
+              c: colorIndex,
+              p: pts.map((pt) => ({ x: Number(pt.x || 0), y: Number(pt.y || 0) })),
+              cl: Boolean(flag & 1)
+            });
+          }
+        } else if (ft === DwgObjectType.DWG_TYPE_POLYLINE_3D) {
+          const pts = lib.dwg_entity_polyline_3d_get_points ? lib.dwg_entity_polyline_3d_get_points(objPtr) : [];
+          if (Array.isArray(pts) && pts.length >= 2) {
+            const flag = lib.dwg_dynapi_entity_data(tio, 'flag') || 0;
+            out.push({
+              t: 'POLYLINE',
+              l: layerName,
+              c: colorIndex,
+              p: pts.map((pt) => ({ x: Number(pt.x || 0), y: Number(pt.y || 0) })),
+              cl: Boolean(flag & 1)
+            });
+          }
+        } else if (ft === DwgObjectType.DWG_TYPE_CIRCLE) {
+          const c = lib.dwg_dynapi_entity_data(tio, 'center');
+          const r = lib.dwg_dynapi_entity_data(tio, 'radius');
+          if (c && isFinite(c.x) && isFinite(c.y) && r > 0) {
+            out.push({ t: 'CIRCLE', l: layerName, c: colorIndex, pt: { x: c.x, y: c.y }, r: Number(r) });
+          }
+        } else if (ft === DwgObjectType.DWG_TYPE_ARC) {
+          const c = lib.dwg_dynapi_entity_data(tio, 'center');
+          const r = lib.dwg_dynapi_entity_data(tio, 'radius');
+          const sa = lib.dwg_dynapi_entity_data(tio, 'start_angle') || 0;
+          const ea = lib.dwg_dynapi_entity_data(tio, 'end_angle') || (Math.PI * 2);
+          if (c && isFinite(c.x) && isFinite(c.y) && r > 0) {
+            out.push({ t: 'ARC', l: layerName, c: colorIndex, pt: { x: c.x, y: c.y }, r: Number(r), sa: sa * radToDeg, ea: ea * radToDeg });
+          }
+        } else if (ft === DwgObjectType.DWG_TYPE_ELLIPSE) {
+          const c = lib.dwg_dynapi_entity_data(tio, 'center');
+          const maj = lib.dwg_dynapi_entity_data(tio, 'sm_axis');
+          const rat = lib.dwg_dynapi_entity_data(tio, 'axis_ratio') || 0.5;
+          if (c && maj && isFinite(c.x) && isFinite(c.y)) {
+            out.push({ t: 'ELLIPSE', l: layerName, c: colorIndex, pt: { x: c.x, y: c.y }, maj: { x: maj.x || 1, y: maj.y || 0 }, rat: Number(rat) });
+          }
+        } else if (ft === DwgObjectType.DWG_TYPE_POINT) {
+          const p = lib.dwg_dynapi_entity_data(tio, 'x') != null
+            ? { x: lib.dwg_dynapi_entity_data(tio, 'x'), y: lib.dwg_dynapi_entity_data(tio, 'y') }
+            : null;
+          if (p && isFinite(p.x) && isFinite(p.y)) {
+            out.push({ t: 'POINT', l: layerName, c: colorIndex, pt: p });
+          }
+        } else if (ft === DwgObjectType.DWG_TYPE_TEXT) {
+          const pos = lib.dwg_dynapi_entity_data(tio, 'ins_pt');
+          const txt = String(lib.dwg_dynapi_entity_data(tio, 'text_value') || '').trim();
+          const h = lib.dwg_dynapi_entity_data(tio, 'height') || 2.5;
+          if (pos && txt && isFinite(pos.x) && isFinite(pos.y)) {
+            out.push({ t: 'TEXT', l: layerName, c: colorIndex, pt: { x: pos.x, y: pos.y }, txt: txt, h: Math.max(0.5, Number(h)) });
+          }
+        } else if (ft === DwgObjectType.DWG_TYPE_MTEXT) {
+          const pos = lib.dwg_dynapi_entity_data(tio, 'ins_pt');
+          const rawTxt = String(lib.dwg_dynapi_entity_data(tio, 'text') || '');
+          const cleanTxt = rawTxt.replace(/\\[A-Za-z][^;]*;/g, '').replace(/[{}]/g, '').trim();
+          const h = lib.dwg_dynapi_entity_data(tio, 'text_height') || 2.5;
+          if (pos && cleanTxt && isFinite(pos.x) && isFinite(pos.y)) {
+            out.push({ t: 'TEXT', l: layerName, c: colorIndex, pt: { x: pos.x, y: pos.y }, txt: cleanTxt, h: Math.max(0.5, Number(h)) });
+          }
+        } else if (ft === DwgObjectType.DWG_TYPE_SPLINE) {
+          const numFit = lib.dwg_dynapi_entity_data(tio, 'num_fit_pts') || 0;
+          const fitPtr = lib.dwg_dynapi_entity_data(tio, 'fit_pts');
+          const numCtrl = lib.dwg_dynapi_entity_data(tio, 'num_ctrl_pts') || 0;
+          const ctrlPtr = lib.dwg_dynapi_entity_data(tio, 'ctrl_pts');
+          let pts = [];
+          if (numFit >= 2 && fitPtr) {
+            pts = lib.dwg_ptr_to_point3d_array(fitPtr, Math.min(numFit, 1024));
+          } else if (numCtrl >= 2 && ctrlPtr) {
+            pts = lib.dwg_ptr_to_point3d_array(ctrlPtr, Math.min(numCtrl, 1024));
+          }
+          if (pts.length >= 2) {
+            out.push({ t: 'POLYLINE', l: layerName, c: colorIndex, p: pts.map((pt) => ({ x: pt.x, y: pt.y })), cl: false });
+          }
+        } else if (ft === DwgObjectType.DWG_TYPE_SOLID || ft === DwgObjectType.DWG_TYPE_3DFACE) {
+          const c1 = lib.dwg_dynapi_entity_data(tio, 'corner1');
+          const c2 = lib.dwg_dynapi_entity_data(tio, 'corner2');
+          const c3 = lib.dwg_dynapi_entity_data(tio, 'corner3');
+          const c4 = lib.dwg_dynapi_entity_data(tio, 'corner4');
+          const pts = [c1, c2, c3, c4].filter((pt) => pt && isFinite(pt.x) && isFinite(pt.y)).map((pt) => ({ x: pt.x, y: pt.y }));
+          if (pts.length >= 2) {
+            out.push({ t: 'POLYLINE', l: layerName, c: colorIndex, p: pts, cl: true });
+          }
+        }
+      } catch (_) {}
+    }
+
+    const layersOut = Array.from(layerColorMap.entries()).map(([name, colorIndex]) => ({ name, colorIndex }));
+    const verInfo = lib.dwg_get_version_type ? lib.dwg_get_version_type(dwgPtr) : null;
+    const acadVersion = (verInfo && verInfo.type) ? String(verInfo.type).toUpperCase() : (fallbackAcadVer || 'DWG');
+    return { acadVersion, layers: layersOut, entities: out };
+  }
+
+  async function ensureLibreDwg() {
+    if (!window.__libreDwgInstance) {
+      reportProgress('Initializing offline DWG WASM engine...');
+      const libMod = window['libredwg-web'];
+      if (!libMod || !libMod.LibreDwg) {
+        throw new Error('LibreDwg WASM module did not initialize.');
+      }
+      window.__libreDwgInstance = await libMod.LibreDwg.create(
+        'https://appassets.androidplatform.net/assets/cad'
+      );
+    }
+    return window.__libreDwgInstance;
+  }
+
+  async function decodeBytesBuffer(arrayBuffer, fallbackAcadVer) {
+    const lib = await ensureLibreDwg();
+    const libMod = window['libredwg-web'] || {};
+    const byteLen = arrayBuffer.byteLength;
+    reportProgress('Reading AutoCAD DWG binary (' + (byteLen / (1024 * 1024)).toFixed(1) + ' MB)...');
+    await new Promise((r) => setTimeout(r, 16));
+
+    const dwgPtr = lib.dwg_read_data(arrayBuffer, 0);
+    if (dwgPtr == null || dwgPtr === 0) {
+      throw new Error('LibreDwg could not parse this DWG file.');
+    }
+
+    let payloadObj = null;
+    try {
+      const numObjects = lib.dwg_get_num_objects ? lib.dwg_get_num_objects(dwgPtr) : 0;
+      if (byteLen > 3 * 1024 * 1024 || numObjects > 18000) {
+        reportProgress('Extracting model-space CAD layers & geometry...');
+        await new Promise((r) => setTimeout(r, 16));
+        payloadObj = extractFastModelSpace(lib, dwgPtr, libMod.Dwg_Object_Type || {}, fallbackAcadVer);
+      }
+
+      const fastNonPointCount = (payloadObj && Array.isArray(payloadObj.entities))
+        ? payloadObj.entities.filter((e) => e && e.t !== 'POINT').length
+        : 0;
+      if (!payloadObj || !payloadObj.entities || payloadObj.entities.length === 0 || fastNonPointCount < 2) {
+        reportProgress('Converting DWG database & blocks...');
+        await new Promise((r) => setTimeout(r, 16));
+        const db = lib.convert(dwgPtr);
+        const layerColorMap = new Map();
+        const layerEntries = db?.tables?.LAYER?.entries || [];
+        for (const lyr of layerEntries) {
+          if (lyr && lyr.name) layerColorMap.set(String(lyr.name), Number(lyr.colorIndex || 7));
+        }
+        const blockMap = new Map();
+        const blockEntries = db?.tables?.BLOCK_RECORD?.entries || [];
+        for (const blk of blockEntries) {
+          if (blk && blk.name && Array.isArray(blk.entities)) blockMap.set(String(blk.name), blk.entities);
+        }
+        const outEntities = [];
+        const rawEntities = db?.entities || [];
+        for (const ent of rawEntities) {
+          emitEntity(ent, outEntities, layerColorMap, blockMap, null, 0);
+        }
+        payloadObj = {
+          acadVersion: db?.header?.ACADVER || fallbackAcadVer || 'DWG',
+          layers: Array.from(layerColorMap.entries()).map(([name, colorIndex]) => ({ name, colorIndex })),
+          entities: outEntities
+        };
+      }
+    } finally {
+      try { lib.dwg_free(dwgPtr); } catch (_) {}
+    }
+
+    reportProgress('Rendering CAD drawing...');
+    const payload = JSON.stringify(payloadObj);
+    if (window.AndroidDwgBridge && window.AndroidDwgBridge.onDwgDecoded) {
+      window.AndroidDwgBridge.onDwgDecoded(payload);
+    }
+  }
+
+  window.decodeDwgFromUrl = async function (localUrl, fallbackAcadVer) {
+    try {
+      reportProgress('Streaming DWG file into decoder...');
+      const resp = await fetch(localUrl, { cache: 'no-store' });
+      if (!resp.ok) {
+        throw new Error('Failed to stream local DWG file (HTTP ' + resp.status + ').');
+      }
+      const buf = await resp.arrayBuffer();
+      await decodeBytesBuffer(buf, fallbackAcadVer);
+    } catch (err) {
+      reportError(err);
+    }
+  };
+
+  window.finalizeAndDecodeDwg = async function (fallbackAcadVer) {
+    try {
+      const b64 = window.__chunkBuffer.join('');
+      window.__chunkBuffer = [];
+      const bytes = base64ToUint8Array(b64);
+      await decodeBytesBuffer(bytes.buffer, fallbackAcadVer);
+    } catch (err) {
+      window.__chunkBuffer = [];
+      reportError(err);
+    }
+  };
+
+  const s = document.createElement('script');
+  s.src = 'https://appassets.androidplatform.net/assets/cad/libredwg-web.umd.js';
+  s.onload = () => {
+    if (window.AndroidDwgBridge && window.AndroidDwgBridge.onBridgeLoaded) {
+      window.AndroidDwgBridge.onBridgeLoaded();
+    }
+  };
+  s.onerror = () => {
+    reportError('Failed to load offline DWG WASM script.');
+  };
+  document.head.appendChild(s);
+</script>
+</body>
+</html>

@@ -1,0 +1,609 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>AniX Excel</title>
+<link rel="stylesheet" href="./xspreadsheet.css" />
+<style>
+  :root {
+    --z: 1;
+  }
+  * {
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #101317;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  #xs-viewport {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background: #ffffff;
+  }
+  #xs-scale-stage {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: calc(100vw / var(--z));
+    height: calc(100vh / var(--z));
+    transform: scale(var(--z));
+    transform-origin: 0 0;
+    will-change: transform;
+  }
+  #xs-container {
+    width: 100%;
+    height: 100%;
+  }
+  body.read-only .x-spreadsheet-toolbar {
+    display: none !important;
+  }
+  .x-spreadsheet-bottombar {
+    background: #f3f6f9 !important;
+  }
+  #loading-overlay {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    background: #101317;
+    color: #e6edf3;
+    z-index: 9999;
+    font-size: 14px;
+    gap: 10px;
+  }
+  #loading-overlay.hidden {
+    display: none;
+  }
+  #pinch-badge {
+    position: fixed;
+    right: 12px;
+    top: 12px;
+    z-index: 9000;
+    background: rgba(16, 19, 23, 0.85);
+    color: #81c995;
+    border: 1px solid rgba(129, 201, 149, 0.45);
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 700;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.15s ease;
+  }
+  #pinch-badge.visible {
+    opacity: 1;
+  }
+</style>
+</head>
+<body class="read-only">
+<div id="loading-overlay">Loading AniX Excel engine...</div>
+<div id="pinch-badge">100%</div>
+<div id="xs-viewport">
+  <div id="xs-scale-stage">
+    <div id="xs-container"></div>
+  </div>
+</div>
+
+<script src="./xlsx.bundle.js"></script>
+<script src="./xspreadsheet.js"></script>
+<script>
+(function() {
+  const MIN_ZOOM = 0.5;
+  const MAX_ZOOM = 2.5;
+  let currentZoom = 1.0;
+  let xs = null;
+  let rawBase64Chunks = [];
+  let currentExt = 'xlsx';
+  let currentFileName = 'workbook.xlsx';
+  let isEditMode = false;
+  let isDirty = false;
+  let searchMatches = [];
+  let searchCursor = -1;
+  let resizeTimer = null;
+  let badgeTimer = null;
+
+  const viewportEl = document.getElementById('xs-viewport');
+  const stageEl = document.getElementById('xs-scale-stage');
+  const containerEl = document.getElementById('xs-container');
+  const loadingEl = document.getElementById('loading-overlay');
+  const badgeEl = document.getElementById('pinch-badge');
+
+  function bridge() {
+    return window.AndroidExcelBridge || null;
+  }
+
+  function showZoomBadge(pct) {
+    badgeEl.textContent = pct + '%';
+    badgeEl.classList.add('visible');
+    if (badgeTimer) clearTimeout(badgeTimer);
+    badgeTimer = setTimeout(() => badgeEl.classList.remove('visible'), 1100);
+  }
+
+  function updateStageCss(z) {
+    document.documentElement.style.setProperty('--z', String(z));
+  }
+
+  function syncSpreadsheetViewport() {
+    if (!xs) return;
+    try {
+      window.dispatchEvent(new Event('resize'));
+      if (xs.sheet && typeof xs.sheet.reload === 'function') {
+        xs.sheet.reload();
+      }
+    } catch (_) {}
+  }
+
+  function setZoomScale(scale, showBadge) {
+    const clamped = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, scale));
+    currentZoom = clamped;
+    updateStageCss(clamped);
+    const pct = Math.round(clamped * 100);
+    if (showBadge !== false) showZoomBadge(pct);
+    if (bridge() && bridge().onZoomChanged) {
+      bridge().onZoomChanged(pct);
+    }
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(syncSpreadsheetViewport, 60);
+  }
+
+  // Two-finger pinch-to-zoom capture handler: intercepts 2-finger gestures BEFORE x-spreadsheet's 1-finger touchmove preventDefault()
+  let pinchState = null;
+  function touchDist(t1, t2) {
+    const dx = t1.clientX - t2.clientX;
+    const dy = t1.clientY - t2.clientY;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  document.addEventListener('touchstart', function(e) {
+    if (e.touches && e.touches.length === 2) {
+      pinchState = {
+        startDist: Math.max(10, touchDist(e.touches[0], e.touches[1])),
+        startZoom: currentZoom
+      };
+      e.stopImmediatePropagation();
+      e.preventDefault();
+    } else if (pinchState) {
+      e.stopImmediatePropagation();
+    }
+  }, { capture: true, passive: false });
+
+  document.addEventListener('touchmove', function(e) {
+    if (pinchState && e.touches && e.touches.length === 2) {
+      const dist = touchDist(e.touches[0], e.touches[1]);
+      const next = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, pinchState.startZoom * (dist / pinchState.startDist)));
+      currentZoom = next;
+      updateStageCss(next);
+      const pct = Math.round(next * 100);
+      showZoomBadge(pct);
+      if (bridge() && bridge().onZoomChanged) bridge().onZoomChanged(pct);
+      e.stopImmediatePropagation();
+      e.preventDefault();
+    }
+  }, { capture: true, passive: false });
+
+  function finishPinch(e) {
+    if (pinchState && (!e.touches || e.touches.length < 2)) {
+      pinchState = null;
+      syncSpreadsheetViewport();
+      e.stopImmediatePropagation();
+    }
+  }
+  document.addEventListener('touchend', finishPinch, { capture: true, passive: false });
+  document.addEventListener('touchcancel', finishPinch, { capture: true, passive: false });
+
+  // Prevent accidental edits in Read Mode while still letting user select cells & pinch/scroll
+  document.addEventListener('dblclick', function(e) {
+    if (!isEditMode) {
+      e.stopImmediatePropagation();
+      e.preventDefault();
+    }
+  }, { capture: true });
+
+  document.addEventListener('keydown', function(e) {
+    if (!isEditMode && e.target && e.target.tagName !== 'INPUT') {
+      e.stopImmediatePropagation();
+      e.preventDefault();
+    }
+  }, { capture: true });
+
+  function b64ToUint8Array(b64) {
+    const bin = atob(b64);
+    const len = bin.length;
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+
+  function normalizeHexColor(rgb) {
+    if (!rgb || typeof rgb !== 'string') return null;
+    const clean = rgb.replace(/^#/, '').trim();
+    if (/^[0-9a-fA-F]{6}$/.test(clean)) return '#' + clean.toUpperCase();
+    if (/^[0-9a-fA-F]{8}$/.test(clean)) return '#' + clean.slice(2).toUpperCase();
+    return null;
+  }
+
+  function sheetJsToXSpreadsheet(wb) {
+    const out = [];
+    (wb.SheetNames || []).forEach(function(sheetName) {
+      const ws = wb.Sheets[sheetName];
+      if (!ws) return;
+      const o = { name: sheetName, rows: {}, styles: [], merges: [], cols: {} };
+      const styleMap = {};
+      function internStyle(sObj) {
+        if (!sObj || Object.keys(sObj).length === 0) return -1;
+        const key = JSON.stringify(sObj);
+        if (styleMap[key] !== undefined) return styleMap[key];
+        const idx = o.styles.length;
+        o.styles.push(sObj);
+        styleMap[key] = idx;
+        return idx;
+      }
+
+      const ref = ws['!ref'];
+      const range = ref ? XLSX.utils.decode_range(ref) : { s: { r: 0, c: 0 }, e: { r: 19, c: 7 } };
+      const maxR = Math.min(Math.max(range.e.r, 19), 5000);
+      const maxC = Math.min(Math.max(range.e.c, 7), 150);
+
+      for (let r = range.s.r; r <= range.e.r && r <= 5000; r++) {
+        const rowCells = {};
+        let hasRowData = false;
+        for (let c = range.s.c; c <= range.e.c && c <= 150; c++) {
+          const addr = XLSX.utils.encode_cell({ r: r, c: c });
+          const cell = ws[addr];
+          if (!cell) continue;
+          let textVal = '';
+          if (cell.f) {
+            textVal = '=' + cell.f;
+          } else if (cell.w !== undefined && cell.w !== null) {
+            textVal = String(cell.w);
+          } else if (cell.v !== undefined && cell.v !== null) {
+            textVal = String(cell.v);
+          }
+          const cellData = { text: textVal };
+          if (cell.s) {
+            const xsStyle = {};
+            if (cell.s.fgColor || (cell.s.fill && cell.s.fill.fgColor && cell.s.fill.fgColor.rgb)) {
+              const bg = normalizeHexColor(cell.s.fill && cell.s.fill.fgColor && cell.s.fill.fgColor.rgb);
+              if (bg && bg !== '#000000') xsStyle.bgcolor = bg;
+            }
+            if (cell.s.font) {
+              const f = {};
+              if (cell.s.font.bold) f.bold = true;
+              if (cell.s.font.italic) f.italic = true;
+              if (cell.s.font.sz) f.size = Number(cell.s.font.sz);
+              if (Object.keys(f).length > 0) xsStyle.font = f;
+              if (cell.s.font.color && cell.s.font.color.rgb) {
+                const fc = normalizeHexColor(cell.s.font.color.rgb);
+                if (fc) xsStyle.color = fc;
+              }
+              if (cell.s.font.underline) xsStyle.underline = true;
+              if (cell.s.font.strike) xsStyle.strike = true;
+            }
+            if (cell.s.alignment) {
+              if (cell.s.alignment.horizontal) xsStyle.align = cell.s.alignment.horizontal;
+              if (cell.s.alignment.vertical) xsStyle.valign = cell.s.alignment.vertical;
+              if (cell.s.alignment.wrapText) xsStyle.textwrap = true;
+            }
+            const sIdx = internStyle(xsStyle);
+            if (sIdx >= 0) cellData.style = sIdx;
+          }
+          rowCells[c] = cellData;
+          hasRowData = true;
+        }
+        if (hasRowData) {
+          o.rows[r] = { cells: rowCells };
+        }
+      }
+
+      if (Array.isArray(ws['!merges'])) {
+        ws['!merges'].forEach(function(m) {
+          o.merges.push(XLSX.utils.encode_range(m));
+          const tlRow = o.rows[m.s.r];
+          if (tlRow && tlRow.cells && tlRow.cells[m.s.c]) {
+            tlRow.cells[m.s.c].merge = [m.e.r - m.s.r, m.e.c - m.s.c];
+          }
+        });
+      }
+
+      if (Array.isArray(ws['!cols'])) {
+        ws['!cols'].forEach(function(colInfo, idx) {
+          if (colInfo && colInfo.wpx) {
+            o.cols[idx] = { width: Math.max(50, Math.min(420, Math.round(colInfo.wpx))) };
+          } else if (colInfo && colInfo.wch) {
+            o.cols[idx] = { width: Math.max(50, Math.min(420, Math.round(colInfo.wch * 8.5))) };
+          }
+        });
+      }
+
+      o.rows.len = Math.max(60, maxR + 12);
+      o.cols.len = Math.max(20, maxC + 4);
+      out.push(o);
+    });
+    if (out.length === 0) {
+      out.push({ name: 'Sheet1', rows: { len: 60 }, cols: { len: 20 } });
+    }
+    return out;
+  }
+
+  function xSpreadsheetToSheetJs(xsSheets) {
+    const wb = XLSX.utils.book_new();
+    (xsSheets || []).forEach(function(sheetObj, sIdx) {
+      const ws = {};
+      const styles = sheetObj.styles || [];
+      let maxR = 0;
+      let maxC = 0;
+      const rowsObj = sheetObj.rows || {};
+      Object.keys(rowsObj).forEach(function(rKey) {
+        if (rKey === 'len') return;
+        const rIdx = parseInt(rKey, 10);
+        if (isNaN(rIdx)) return;
+        const rowData = rowsObj[rKey];
+        const cells = (rowData && rowData.cells) || {};
+        Object.keys(cells).forEach(function(cKey) {
+          const cIdx = parseInt(cKey, 10);
+          if (isNaN(cIdx)) return;
+          const cellObj = cells[cKey];
+          if (!cellObj) return;
+          const rawText = cellObj.text !== undefined && cellObj.text !== null ? String(cellObj.text) : '';
+          const hasStyle = cellObj.style !== undefined && styles[cellObj.style];
+          if (rawText === '' && !hasStyle) return;
+
+          if (rIdx > maxR) maxR = rIdx;
+          if (cIdx > maxC) maxC = cIdx;
+          const addr = XLSX.utils.encode_cell({ r: rIdx, c: cIdx });
+          let xlCell = { t: 's', v: rawText };
+          if (rawText.startsWith('=') && rawText.length > 1) {
+            xlCell = { t: 'n', f: rawText.slice(1) };
+          } else if (rawText !== '' && !isNaN(Number(rawText)) && !/^0[0-9]+/.test(rawText.trim())) {
+            xlCell = { t: 'n', v: Number(rawText) };
+          } else if (rawText === 'TRUE' || rawText === 'FALSE') {
+            xlCell = { t: 'b', v: rawText === 'TRUE' };
+          }
+
+          if (hasStyle) {
+            const st = styles[cellObj.style];
+            const xlStyle = {};
+            if (st.bgcolor) {
+              const hex = st.bgcolor.replace('#', '');
+              xlStyle.fill = { patternType: 'solid', fgColor: { rgb: hex } };
+            }
+            const fontObj = {};
+            if (st.font) {
+              if (st.font.bold) fontObj.bold = true;
+              if (st.font.italic) fontObj.italic = true;
+              if (st.font.size) fontObj.sz = st.font.size;
+            }
+            if (st.color) fontObj.color = { rgb: st.color.replace('#', '') };
+            if (st.underline) fontObj.underline = true;
+            if (st.strike) fontObj.strike = true;
+            if (Object.keys(fontObj).length > 0) xlStyle.font = fontObj;
+            if (st.align || st.valign || st.textwrap) {
+              xlStyle.alignment = {
+                horizontal: st.align || undefined,
+                vertical: st.valign || undefined,
+                wrapText: !!st.textwrap
+              };
+            }
+            if (Object.keys(xlStyle).length > 0) xlCell.s = xlStyle;
+          }
+          ws[addr] = xlCell;
+        });
+      });
+
+      if (Array.isArray(sheetObj.merges) && sheetObj.merges.length > 0) {
+        ws['!merges'] = sheetObj.merges.map(function(rngStr) {
+          return XLSX.utils.decode_range(rngStr);
+        });
+      }
+
+      if (sheetObj.cols) {
+        const colWidths = [];
+        Object.keys(sheetObj.cols).forEach(function(k) {
+          if (k === 'len') return;
+          const idx = parseInt(k, 10);
+          if (!isNaN(idx) && sheetObj.cols[k] && sheetObj.cols[k].width) {
+            colWidths[idx] = { wpx: sheetObj.cols[k].width };
+          }
+        });
+        if (colWidths.length > 0) ws['!cols'] = colWidths;
+      }
+
+      ws['!ref'] = XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: maxR, c: maxC } });
+      const title = (sheetObj.name || ('Sheet' + (sIdx + 1))).slice(0, 31);
+      XLSX.utils.book_append_sheet(wb, ws, title);
+    });
+    return wb;
+  }
+
+  function emitStats() {
+    if (!xs) return;
+    try {
+      const sheets = xs.getData() || [];
+      const activeIdx = xs.datas ? xs.datas.indexOf(xs.data) : 0;
+      const active = sheets[Math.max(0, activeIdx)] || sheets[0];
+      const name = active ? active.name : 'Sheet1';
+      const rowsCount = active && active.rows ? Object.keys(active.rows).filter(k => k !== 'len').length : 0;
+      if (bridge() && bridge().onStatsChanged) {
+        bridge().onStatsChanged(name, rowsCount, sheets.length);
+      }
+    } catch (_) {}
+  }
+
+  function initSpreadsheet(convertedSheets) {
+    containerEl.innerHTML = '';
+    const options = {
+      mode: 'edit',
+      showToolbar: true,
+      showGrid: true,
+      showContextmenu: true,
+      showBottomBar: true,
+      view: {
+        height: function() { return Math.max(240, Math.round(window.innerHeight / currentZoom)); },
+        width: function() { return Math.max(260, Math.round(window.innerWidth / currentZoom)); }
+      },
+      row: { len: 100, height: 28 },
+      col: { len: 26, width: 105, indexWidth: 52, minWidth: 52 }
+    };
+    xs = window.x_spreadsheet('#xs-container', options).loadData(convertedSheets);
+    xs.change(function() {
+      if (!isDirty) {
+        isDirty = true;
+        if (bridge() && bridge().onDirtyChanged) bridge().onDirtyChanged(true);
+      }
+      emitStats();
+    });
+    loadingEl.classList.add('hidden');
+    emitStats();
+    if (bridge() && bridge().onHostReady) {
+      bridge().onHostReady(convertedSheets.length);
+    }
+  }
+
+  function escapeHtml(s) {
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  window.ATExcelHost = {
+    resetChunks: function(ext, fileName) {
+      rawBase64Chunks = [];
+      currentExt = (ext || 'xlsx').toLowerCase();
+      currentFileName = fileName || 'workbook.xlsx';
+      isDirty = false;
+    },
+    appendChunk: function(chunk) {
+      rawBase64Chunks.push(chunk);
+    },
+    commitLoad: function() {
+      try {
+        const b64 = rawBase64Chunks.join('');
+        rawBase64Chunks = [];
+        let wb;
+        if (currentExt === 'csv' || currentExt === 'tsv') {
+          const bytes = b64ToUint8Array(b64);
+          const text = new TextDecoder('utf-8').decode(bytes);
+          wb = XLSX.read(text, { type: 'string', FS: currentExt === 'tsv' ? '\t' : ',' });
+        } else {
+          const bytes = b64ToUint8Array(b64);
+          wb = XLSX.read(bytes, { type: 'array', cellFormula: true, cellStyles: true });
+        }
+        const sheets = sheetJsToXSpreadsheet(wb);
+        initSpreadsheet(sheets);
+      } catch (err) {
+        loadingEl.textContent = 'Spreadsheet load note: ' + (err && err.message ? err.message : String(err));
+        if (bridge() && bridge().onHostError) {
+          bridge().onHostError(String(err && err.message ? err.message : err));
+        }
+      }
+    },
+    setEditMode: function(enabled) {
+      isEditMode = !!enabled;
+      if (isEditMode) {
+        document.body.classList.remove('read-only');
+      } else {
+        document.body.classList.add('read-only');
+      }
+      setTimeout(syncSpreadsheetViewport, 30);
+    },
+    setZoomPercent: function(pct) {
+      setZoomScale((Number(pct) || 100) / 100.0, true);
+    },
+    fitScreen: function() {
+      setZoomScale(1.0, true);
+    },
+    findQuery: function(query) {
+      if (!xs || !query) return;
+      const q = String(query).toLowerCase();
+      searchMatches = [];
+      const activeIdx = xs.datas ? xs.datas.indexOf(xs.data) : 0;
+      const active = (xs.getData() || [])[Math.max(0, activeIdx)];
+      if (!active || !active.rows) return;
+      Object.keys(active.rows).forEach(function(rKey) {
+        if (rKey === 'len') return;
+        const r = parseInt(rKey, 10);
+        const cells = active.rows[rKey] && active.rows[rKey].cells ? active.rows[rKey].cells : {};
+        Object.keys(cells).forEach(function(cKey) {
+          const c = parseInt(cKey, 10);
+          const txt = cells[cKey] && cells[cKey].text ? String(cells[cKey].text) : '';
+          if (txt.toLowerCase().indexOf(q) >= 0) {
+            searchMatches.push({ r: r, c: c, txt: txt });
+          }
+        });
+      });
+      if (searchMatches.length === 0) {
+        if (bridge() && bridge().onSearchResult) bridge().onSearchResult(0, 0, '');
+        return;
+      }
+      searchCursor = (searchCursor + 1) % searchMatches.length;
+      const hit = searchMatches[searchCursor];
+      try {
+        if (xs.sheet && xs.sheet.selector && typeof xs.sheet.selector.set === 'function') {
+          xs.sheet.selector.set(hit.r, hit.c, false);
+          xs.sheet.reload();
+        }
+      } catch (_) {}
+      const ref = XLSX.utils.encode_cell({ r: hit.r, c: hit.c });
+      if (bridge() && bridge().onSearchResult) {
+        bridge().onSearchResult(searchCursor + 1, searchMatches.length, ref + ': ' + hit.txt);
+      }
+    },
+    exportWorkbookBase64: function(outExt) {
+      try {
+        const targetExt = (outExt || 'xlsx').toLowerCase();
+        const wb = xSpreadsheetToSheetJs(xs ? xs.getData() : []);
+        const bookType = targetExt === 'csv' ? 'csv' : 'xlsx';
+        const b64 = XLSX.write(wb, { bookType: bookType, type: 'base64' });
+        if (bridge() && bridge().onExportReady) {
+          bridge().onExportReady(b64, bookType);
+        }
+      } catch (err) {
+        if (bridge() && bridge().onExportError) {
+          bridge().onExportError(String(err && err.message ? err.message : err));
+        }
+      }
+    },
+    exportPrintHtml: function() {
+      try {
+        const wb = xSpreadsheetToSheetJs(xs ? xs.getData() : []);
+        let html = '<!DOCTYPE html><html><head><meta charset="utf-8"><style>' +
+          'body{font-family:sans-serif;font-size:11px;margin:16px;color:#111;}' +
+          'h2{color:#1e8e3e;margin:14px 0 6px;}' +
+          'table{border-collapse:collapse;width:100%;margin-bottom:18px;}' +
+          'td,th{border:1px solid #cbd5e1;padding:5px 7px;text-align:left;}' +
+          'tr:first-child td{font-weight:700;background:#f1f5f9;}' +
+          '</style></head><body>';
+        wb.SheetNames.forEach(function(name) {
+          const ws = wb.Sheets[name];
+          const tableHtml = XLSX.utils.sheet_to_html(ws, { header: '', footer: '' });
+          html += '<h2>' + escapeHtml(currentFileName) + ' &mdash; ' + escapeHtml(name) + '</h2>' + tableHtml;
+        });
+        html += '</body></html>';
+        if (bridge() && bridge().onPrintHtmlReady) {
+          bridge().onPrintHtmlReady(html);
+        }
+      } catch (err) {
+        if (bridge() && bridge().onExportError) {
+          bridge().onExportError(String(err && err.message ? err.message : err));
+        }
+      }
+    }
+  };
+})();
+</script>
+</body>
+</html>

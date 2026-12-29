@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">AniX Drive</string>
+    <string name="video_player_label">Video Player</string>
+    <string name="file_viewer_label">AniX Viewer</string>
+    <string name="viewer_label_excel">AniX Excel</string>
+    <string name="viewer_label_doc">AniX Doc</string>
+    <string name="viewer_label_code">AniX Code</string>
+    <string name="viewer_label_text">AniX Text</string>
+    <string name="viewer_label_cad">AniX CAD</string>
+    <string name="viewer_label_pdf">AniX PDF</string>
+    <string name="viewer_label_image">AniX Image</string>
+    <string name="viewer_label_slides">AniX Slides</string>
+    <string name="viewer_label_archive">AniX Archive</string>
+    <string name="viewer_label_audio">AniX Audio</string>
+</resources>
