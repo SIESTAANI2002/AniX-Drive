@@ -150,7 +150,15 @@ class InAppOAuthManagerTest {
         val sha256 = com.animesh.anix.drive.data.util.AppSigningInfo.formatDigest(sample, "SHA-256")
         assertTrue(Regex("^([0-9A-F]{2}:){19}[0-9A-F]{2}$").matches(sha1))
         assertTrue(Regex("^([0-9A-F]{2}:){31}[0-9A-F]{2}$").matches(sha256))
-        assertTrue(com.animesh.anix.drive.data.util.AppSigningInfo.FALLBACK_SHA1.startsWith("39:D5:D2:"))
+        assertEquals(
+            "com.animesh.anix.drive",
+            com.animesh.anix.drive.data.util.AppSigningInfo.FALLBACK_PACKAGE_NAME
+        )
+        assertEquals(
+            "8E:36:AC:F3:99:8D:B6:E5:E4:01:27:CF:CA:4C:DE:77:08:99:B1:F0",
+            com.animesh.anix.drive.data.util.AppSigningInfo.FALLBACK_SHA1
+        )
+        assertFalse(com.animesh.anix.drive.data.util.AppSigningInfo.FALLBACK_SHA1.startsWith("39:D5:D2:"))
         assertFalse(com.animesh.anix.drive.data.util.AppSigningInfo.FALLBACK_SHA1.startsWith("10:E2:2A:"))
     }
 }

@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.util.Properties
 
 plugins {
   alias(libs.plugins.android.application)
@@ -27,11 +28,20 @@ android {
 
   signingConfigs {
     create("release") {
-      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
-      storeFile = file(keystorePath)
-      storePassword = System.getenv("STORE_PASSWORD")
-      keyAlias = "upload"
-      keyPassword = System.getenv("KEY_PASSWORD")
+      val ksProps = Properties().apply {
+        val f = rootProject.file("keystore.properties")
+        if (f.exists()) f.inputStream().use { load(it) }
+      }
+      val envKeystorePath = System.getenv("KEYSTORE_PATH")
+      val propKeystorePath: String? = ksProps.getProperty("storeFile")
+      storeFile = when {
+        !envKeystorePath.isNullOrBlank() -> file(envKeystorePath)
+        !propKeystorePath.isNullOrBlank() -> rootProject.file(propKeystorePath)
+        else -> file("${rootDir}/my-upload-key.jks")
+      }
+      storePassword = System.getenv("STORE_PASSWORD") ?: ksProps.getProperty("storePassword")
+      keyAlias = ksProps.getProperty("keyAlias") ?: "upload"
+      keyPassword = System.getenv("KEY_PASSWORD") ?: ksProps.getProperty("keyPassword")
     }
     val localDebugKeystore = file("${rootDir}/debug.keystore")
     if (localDebugKeystore.exists()) {

@@ -17,6 +17,7 @@ app/release/
 .env
 *.keystore
 *.jks
+keystore.properties
 google-services.json
 firebase-applet-config.json
 engine/target/

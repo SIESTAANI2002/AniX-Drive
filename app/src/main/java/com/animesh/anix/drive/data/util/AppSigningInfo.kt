@@ -13,9 +13,9 @@ data class AppSigningFingerprints(
 
 object AppSigningInfo {
     const val FALLBACK_PACKAGE_NAME = "com.animesh.anix.drive"
-    const val FALLBACK_SHA1 = "39:D5:D2:A9:93:04:38:6E:7E:96:41:D6:CD:88:1F:BA:8F:C7:EF:84"
+    const val FALLBACK_SHA1 = "8E:36:AC:F3:99:8D:B6:E5:E4:01:27:CF:CA:4C:DE:77:08:99:B1:F0"
     const val FALLBACK_SHA256 =
-        "CB:F0:BF:02:FB:AF:3E:8E:71:2E:1C:65:EE:54:D4:04:5B:79:E6:0A:5B:7B:F7:8E:E9:5C:00:49:2A:5C:DA:76"
+        "FD:49:B7:F0:2A:75:0D:F3:88:C6:6A:B7:C6:15:E8:98:11:DB:55:88:79:0A:09:11:3D:F2:CC:54:57:7A:98:A7"
 
     fun getFingerprints(context: Context): AppSigningFingerprints {
         val packageName = context.packageName.ifBlank { FALLBACK_PACKAGE_NAME }
